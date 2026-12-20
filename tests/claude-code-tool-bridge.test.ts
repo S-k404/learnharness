@@ -91,13 +91,22 @@ test("binds 127.0.0.1", async (t) => {
 		return;
 	}
 
-	await assert.rejects(
-		new Promise((resolve, reject) => {
-			const socket = net.connect(Number(url.port), externalAddress.address, () => resolve(socket.end()));
-			socket.once("error", reject);
-		}),
-		{ code: "ECONNREFUSED" },
-	);
+	// The bridge must not accept on the machine's own LAN address. Depending on the host firewall that
+	// shows up as a refused connection, a silent drop (timeout) or an unreachable network, so only a
+	// connection that is accepted fails the test.
+	const outcome = await new Promise<string>((resolve) => {
+		const socket = net.connect({ port: Number(url.port), host: externalAddress.address });
+		socket.setTimeout(1500, () => {
+			socket.destroy();
+			resolve("not accepting (timed out)");
+		});
+		socket.once("connect", () => {
+			socket.destroy();
+			resolve("accepted");
+		});
+		socket.once("error", (error: NodeJS.ErrnoException) => resolve(`not accepting (${error.code})`));
+	});
+	assert.notEqual(outcome, "accepted", "the bridge accepted a connection on a non-loopback address");
 });
 
 test("tools/call stays pending until resolved and returns its text and image content", async (t) => {

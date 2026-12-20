@@ -1,8 +1,10 @@
 # Comprehensive Implementation Blueprint: Recommended Features (1 – 5)
 
 > [!IMPORTANT]
-> **STATUS: PENDING USER APPROVAL TO EXECUTE**  
-> As instructed, **no code has been modified, no container has been restarted, and no background task has been executed**. This document serves as the complete, auditable blueprint for features 1 through 5. When you are ready for execution, simply confirm.
+> **STATUS (2026-12-20): Feature 1 is done. Features 2 to 5 are not done**: they are browser or API-key steps for the owner.
+> Feature 1 shipped more broadly than sketched below: `EBUSY` and `EXDEV` are handled on every platform, the auth store
+> opts into the in-place fallback, and the in-place save keeps `auth.json` at mode 0600. The default compose service
+> also keeps `auth.json` in a mounted directory (`auth-dir/`), where the normal rename works.
 
 ---
 

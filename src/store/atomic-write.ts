@@ -4,8 +4,8 @@
  * writeFileAtomicSync(file, text) writes a temp beside the target, fsyncs it,
  * and renames it over the target. On this path readers see the old bytes or
  * the complete new bytes. Callers keep building the exact bytes and keep
- * their own mkdirSync. Previously in-place writers explicitly opt into the
- * Windows compatibility fallback; previously atomic writers do not.
+ * their own mkdirSync. Previously in-place writers, and the auth store, opt
+ * into the in-place fallback; other writers do not.
  *
  *   writeFileAtomicSync(file, JSON.stringify(record, null, "\t"));
  *   writeFileAtomicSync(AUTH_FILE, text, { mode: 0o600 }); // secrets
@@ -15,11 +15,13 @@
  *  - The rename path protects against process interruption during writes.
  *    The folder is not fsynced: this is not a power-loss durability guarantee.
  *  - No locking: two writers of one file still race, and the last one wins.
- *  - Windows refuses to rename over files another process holds open
- *    (antivirus, the Search indexer, backup tools). The rename is retried for
- *    about 100 ms, blocking the thread. If still held, only callers with
- *    allowInPlaceFallback save in place (the pre-#403 interruption risk),
- *    and never through a symlink.
+ *  - Some targets can't be renamed over. A file bind-mounted on its own (Docker
+ *    `./auth.json:/app/auth.json`) gives EBUSY or EXDEV; Windows refuses files
+ *    another process holds open (antivirus, the Search indexer, backup tools)
+ *    with EBUSY, EPERM or EACCES. The rename is retried for about 100 ms,
+ *    blocking the thread (not for EXDEV, which waiting can't clear). If it
+ *    still fails, only callers with allowInPlaceFallback save in place (the
+ *    pre-#403 interruption risk), and never through a symlink.
  *    The fsynced temp stays until that write lands, and is kept if it fails
  *    midway. Other callers throw, leaving the old file untouched.
  *  - Rename replaces the named path, including a symlink, not its referent.
@@ -52,17 +54,18 @@ export function writeFileAtomicSync(file: string, text: string, options?: { mode
 		}
 		// `file` goes to renameSync exactly as given: test fault hooks match on it.
 		if (renameRetryingSync(tmp, file, options?.allowInPlaceFallback ?? false)) return;
-		target = fs.openSync(file, "w"); // held past the retry: save in place, as before #403
+		target = fs.openSync(file, "w", options?.mode ?? 0o666); // can't be replaced: save in place, as before #403
 	} catch (error) {
 		removeTemp(tmp); // the target was not touched
 		throw error;
 	}
 	try {
+		if (options?.mode !== undefined) tightenMode(target, options.mode, file); // an existing file keeps its old mode otherwise
 		fs.writeFileSync(target, text, "utf-8"); // if this fails, the temp is kept: it is the only complete copy
 	} finally {
 		fs.closeSync(target);
 	}
-	console.warn(`[store] ${file} is held open by another program; saved it in place`);
+	console.warn(`[store] ${file} is held open or mounted and can't be replaced; saved it in place`);
 	removeTemp(tmp);
 }
 
@@ -83,7 +86,7 @@ export function removeLeftoverTemps(file: string): void {
 }
 
 /** True when the rename landed. False only when the caller allows the
- *  Windows compatibility fallback and sharing violations outlast the retry. */
+ *  in-place fallback and the target can't be renamed over. */
 function renameRetryingSync(tmp: string, file: string, allowInPlaceFallback: boolean): boolean {
 	const deadline = Date.now() + RENAME_RETRY_MS;
 	for (let delay = 5; ; delay = Math.min(delay * 2, 40)) {
@@ -91,8 +94,8 @@ function renameRetryingSync(tmp: string, file: string, allowInPlaceFallback: boo
 			fs.renameSync(tmp, file);
 			return true;
 		} catch (error) {
-			if (!isSharingViolation(error, file)) throw error;
-			if (Date.now() >= deadline) {
+			if (!isBlockedRename(error, file)) throw error;
+			if ((error as NodeJS.ErrnoException).code === "EXDEV" || Date.now() >= deadline) {
 				// Opening a symlink with "w" would truncate its referent instead of
 				// replacing the named path. Retrying may succeed; fallback must not.
 				if (allowInPlaceFallback && !fs.lstatSync(file, { throwIfNoEntry: false })?.isSymbolicLink()) return false;
@@ -103,12 +106,14 @@ function renameRetryingSync(tmp: string, file: string, allowInPlaceFallback: boo
 	}
 }
 
-/** Windows rename errors that held handles explain (on the target, or on
- *  the fresh temp file when scanners open it). Read-only files or folders
- *  at the target fail the same way, but waiting can't fix those. */
-function isSharingViolation(error: unknown, file: string): boolean {
+/** Rename errors that a mount point (EBUSY, EXDEV) or, on Windows, a held
+ *  handle (on the target, or on the fresh temp file when scanners open it)
+ *  explains. Elsewhere EPERM and EACCES are real permission errors. Read-only
+ *  files or folders at the target are never retried or saved around. */
+function isBlockedRename(error: unknown, file: string): boolean {
 	const code = (error as NodeJS.ErrnoException).code;
-	if (process.platform !== "win32" || (code !== "EPERM" && code !== "EACCES" && code !== "EBUSY")) return false;
+	const windowsHeld = process.platform === "win32" && (code === "EPERM" || code === "EACCES");
+	if (code !== "EBUSY" && code !== "EXDEV" && !windowsHeld) return false;
 	let stat: fs.Stats | undefined;
 	try {
 		stat = fs.statSync(file, { throwIfNoEntry: false });
@@ -117,6 +122,15 @@ function isSharingViolation(error: unknown, file: string): boolean {
 	}
 	if (!stat) return true; // no target yet: the handle is on the temp file
 	return stat.isFile() && (stat.mode & 0o200) !== 0;
+}
+
+function tightenMode(fd: number, mode: number, file: string): void {
+	try {
+		fs.fchmodSync(fd, mode);
+	} catch (error) {
+		// Not the file's owner (some mounts). The bytes still have to be written: the file is already truncated.
+		console.warn(`[store] could not set the permissions of ${file}; check them:`, (error as NodeJS.ErrnoException).code);
+	}
 }
 
 function removeTemp(tmp: string): void {

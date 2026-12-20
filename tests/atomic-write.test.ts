@@ -1,7 +1,7 @@
 /**
  * Crash-safe store writes (#403): src/store/atomic-write.ts. Each save must
  * leave the old bytes or the complete new bytes on the rename path. The
- * opt-in Windows in-place fallback retains the old interruption risk and
+ * opt-in in-place fallback (mounted or held files) retains the old interruption risk and
  * keeps the temp if writing fails midway. The Windows cases fake the
  * rename errors that held files raise; scripts in the verify skill hold real
  * files open.
@@ -229,6 +229,64 @@ describe("writeFileAtomicSync", () => {
 			});
 		}
 	}
+
+	// A single bind-mounted file refuses the rename on Linux. The errors are faked
+	// here; the platform is whatever runs the test.
+	for (const code of ["EBUSY", "EXDEV"]) {
+		for (const allowInPlaceFallback of [false, true]) {
+			it(`mounted file ${code}: in-place fallback is ${allowInPlaceFallback ? "enabled" : "disabled by default"}`, (t) => {
+				const file = target("record.json", "old, and longer than the new text");
+				const rename = t.mock.method(fs, "renameSync", () => { throw fail(code); });
+				const warn = t.mock.method(console, "warn", () => {});
+				if (allowInPlaceFallback) {
+					writeFileAtomicSync(file, "new", { allowInPlaceFallback: true });
+					assert.equal(fs.readFileSync(file, "utf-8"), "new");
+					assert.equal(warn.mock.callCount(), 1);
+				} else {
+					assert.throws(() => writeFileAtomicSync(file, "new"), { code });
+					assert.equal(fs.readFileSync(file, "utf-8"), "old, and longer than the new text");
+					assert.equal(warn.mock.callCount(), 0);
+				}
+				if (code === "EXDEV") assert.equal(rename.mock.callCount(), 1, "waiting can't join two filesystems");
+				else assert.ok(rename.mock.callCount() > 1, "a busy target was retried");
+				assert.deepEqual(temps(file), []);
+			});
+		}
+	}
+
+	it("mounted file: the in-place save narrows a loose mode to the requested one", { skip: process.platform === "win32" && "Windows has no POSIX modes" }, (t) => {
+		const file = target("secret.json", "old");
+		fs.chmodSync(file, 0o644);
+		t.mock.method(fs, "renameSync", () => { throw fail("EBUSY"); });
+		t.mock.method(console, "warn", () => {});
+		writeFileAtomicSync(file, "new", { mode: 0o600, allowInPlaceFallback: true });
+		assert.equal(fs.readFileSync(file, "utf-8"), "new");
+		assert.equal(fs.statSync(file).mode & 0o777, 0o600);
+	});
+
+	it("mounted file: a refused chmod still saves the whole text", (t) => {
+		const file = target("secret.json", "old");
+		t.mock.method(fs, "renameSync", () => { throw fail("EBUSY"); });
+		const chmod = fs.fchmodSync;
+		let calls = 0;
+		t.mock.method(fs, "fchmodSync", (...args: Parameters<typeof chmod>) => {
+			if (++calls === 2) throw fail("EPERM"); // the in-place one, after the temp's
+			return chmod(...args);
+		});
+		const warn = t.mock.method(console, "warn", () => {});
+		writeFileAtomicSync(file, "new", { mode: 0o600, allowInPlaceFallback: true });
+		assert.equal(fs.readFileSync(file, "utf-8"), "new");
+		assert.equal(warn.mock.callCount(), 2, "the refused chmod and the in-place save");
+	});
+
+	it("outside Windows, permission errors are never retried or saved around", { skip: process.platform === "win32" && "Windows treats these as held files" }, (t) => {
+		const file = target("record.json", "old");
+		const rename = t.mock.method(fs, "renameSync", () => { throw fail("EPERM"); });
+		assert.throws(() => writeFileAtomicSync(file, "new", { allowInPlaceFallback: true }), { code: "EPERM" });
+		assert.equal(rename.mock.callCount(), 1);
+		assert.equal(fs.readFileSync(file, "utf-8"), "old");
+		assert.deepEqual(temps(file), []);
+	});
 
 	it("mode applies to the new file", { skip: process.platform === "win32" && "Windows has no POSIX modes" }, () => {
 		const file = target("secret.json", "old");

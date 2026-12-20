@@ -39,10 +39,12 @@ function readMap(): Record<string, string> {
 /** Write the map atomically at mode 0600: a partial write must never
  *  leave a 0644 file (secrets) or a truncated JSON (looks like "no keys").
  *  atomic-write.ts sets the mode on the temp file before the rename, so
- *  the mode never exists relaxed on the final path. */
+ *  the mode never exists relaxed on the final path. An auth.json that is
+ *  bind-mounted on its own can't be renamed over, so it is saved in place
+ *  (still 0600) instead of failing every key save. */
 function writeMap(map: Record<string, unknown>): void {
 	fs.mkdirSync(path.dirname(AUTH_FILE), { recursive: true });
-	writeFileAtomicSync(AUTH_FILE, `${JSON.stringify(map, null, "\t")}\n`, { mode: 0o600 });
+	writeFileAtomicSync(AUTH_FILE, `${JSON.stringify(map, null, "\t")}\n`, { mode: 0o600, allowInPlaceFallback: true });
 }
 
 export const authStore: AuthStore = {

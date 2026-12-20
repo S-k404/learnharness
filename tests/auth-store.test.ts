@@ -64,6 +64,17 @@ describe("AuthStore adapter", () => {
 		assert.deepEqual(authStore.authVars(), { OK: "fine" }, "non-string values drop");
 	});
 
+	it("a bind-mounted auth.json (rename says EBUSY) still saves, at 0600", (t) => {
+		fs.writeFileSync(AUTH_FILE, JSON.stringify({ KEEP: "me" }));
+		fs.chmodSync(AUTH_FILE, 0o644);
+		t.mock.method(fs, "renameSync", () => { throw Object.assign(new Error("EBUSY"), { code: "EBUSY" }); });
+		t.mock.method(console, "warn", () => {});
+		authStore.setAuthVar("OPENROUTER_API_KEY", "sk-or-v1-mounted");
+		assert.deepEqual(authStore.authVars(), { KEEP: "me", OPENROUTER_API_KEY: "sk-or-v1-mounted" });
+		if (process.platform !== "win32") assert.equal(fs.statSync(AUTH_FILE).mode & 0o777, 0o600);
+		assert.deepEqual(fs.readdirSync(TMP).filter((f) => f.includes(".tmp-")), []);
+	});
+
 	it("delete removes just that var; absent delete = silent no-op", () => {
 		fs.writeFileSync(AUTH_FILE, JSON.stringify({ A: "1", B: "2" }));
 		authStore.deleteAuthVar("A");

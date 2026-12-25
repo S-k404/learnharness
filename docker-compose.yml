@@ -56,7 +56,7 @@ services:
              chmod +x docker-entrypoint.sh &&
              ./docker-entrypoint.sh npm run dev"
     ports:
-      - "${LH_PORT:-3000}:3000"
+      - "127.0.0.1:${LH_PORT:-3000}:3000"
     environment:
       - PORT=3000
       - HOSTNAME=0.0.0.0
